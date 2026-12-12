@@ -48,7 +48,7 @@ async def health():
 
 
 r = APIRouter(prefix="/api/telegram")
-PUB = ("id", "tg_id", "username", "title", "about", "is_private", "subs", "last_sync_at", "created_at")
+PUB = ("id", "tg_id", "username", "title", "about", "is_private", "subs", "last_sync_at", "created_at", "folder_id")
 pub = lambda ch: {k: ch[k] for k in PUB}
 
 
@@ -110,9 +110,87 @@ async def logout(u=Depends(current_user)):
     return {"status": "logged_out"}
 
 
+@r.get("/folders")
+async def folders(u=Depends(current_user)):
+    uid = u["id"]
+    await db.pool.execute("INSERT INTO telegram_folders(user_id,name,is_default) VALUES($1,'Мои каналы',true) ON CONFLICT DO NOTHING", uid)
+    rows = await db.pool.fetch("""SELECT f.id,f.name,f.is_default,count(c.id)::int AS channel_count
+        FROM telegram_folders f LEFT JOIN telegram_channels c ON c.folder_id=f.id AND c.user_id=f.user_id
+        WHERE f.user_id=$1 GROUP BY f.id ORDER BY f.is_default DESC,f.created_at,f.id""", uid)
+    return {"items": [dict(x) for x in rows]}
+
+
+class FolderIn(BaseModel):
+    name: str = Field(..., min_length=1, max_length=48)
+
+
+@r.post("/folders")
+async def create_folder(b: FolderIn, u=Depends(current_user)):
+    name = b.name.strip()
+    if not name:
+        raise UserError("Введите название папки")
+    try:
+        row = await db.pool.fetchrow("INSERT INTO telegram_folders(user_id,name) VALUES($1,$2) RETURNING id,name,is_default", u["id"], name)
+    except asyncpg.UniqueViolationError:
+        raise HTTPException(409, "Папка с таким названием уже существует")
+    return {**dict(row), "channel_count": 0}
+
+
+@r.patch("/folders/{fid}")
+async def rename_folder(fid: int, b: FolderIn, u=Depends(current_user)):
+    name = b.name.strip()
+    if not name:
+        raise UserError("Введите название папки")
+    try:
+        row = await db.pool.fetchrow("UPDATE telegram_folders SET name=$3 WHERE id=$1 AND user_id=$2 RETURNING id,name,is_default", fid, u["id"], name)
+    except asyncpg.UniqueViolationError:
+        raise HTTPException(409, "Папка с таким названием уже существует")
+    if not row:
+        raise HTTPException(404, "Папка не найдена")
+    count = await db.pool.fetchval("SELECT count(*) FROM telegram_channels WHERE folder_id=$1", fid)
+    return {**dict(row), "channel_count": count}
+
+
+@r.delete("/folders/{fid}")
+async def delete_folder(fid: int, u=Depends(current_user)):
+    uid = u["id"]
+    async with db.pool.acquire() as conn:
+        async with conn.transaction():
+            target = await conn.fetchrow("SELECT is_default FROM telegram_folders WHERE id=$1 AND user_id=$2 FOR UPDATE", fid, uid)
+            if not target:
+                raise HTTPException(404, "Папка не найдена")
+            if target["is_default"]:
+                raise HTTPException(400, "Папку «Мои каналы» удалить нельзя")
+            default_id = await conn.fetchval("SELECT id FROM telegram_folders WHERE user_id=$1 AND is_default", uid)
+            await conn.execute("UPDATE telegram_channels SET folder_id=$2 WHERE user_id=$1 AND folder_id=$3", uid, default_id, fid)
+            await conn.execute("DELETE FROM telegram_folders WHERE id=$1", fid)
+    return {"deleted": fid, "moved_to": default_id}
+
+
+class MoveChannel(BaseModel):
+    folder_id: int
+
+
+@r.patch("/channels/{cid}/folder")
+async def move_channel(cid: int, b: MoveChannel, u=Depends(current_user)):
+    uid = u["id"]
+    folder = await db.pool.fetchval("SELECT id FROM telegram_folders WHERE id=$1 AND user_id=$2", b.folder_id, uid)
+    if not folder:
+        raise HTTPException(404, "Папка не найдена")
+    row = await db.pool.fetchrow("UPDATE telegram_channels SET folder_id=$3 WHERE id=$1 AND user_id=$2 RETURNING *", cid, uid, folder)
+    if not row:
+        raise HTTPException(404, "Канал не найден")
+    return pub(dict(row))
+
+
 @r.get("/channels")
 async def channels(u=Depends(current_user)):
-    rows = await db.pool.fetch("SELECT * FROM telegram_channels WHERE user_id=$1 ORDER BY created_at", u["id"])
+    uid = u["id"]
+    default_id = await db.pool.fetchval("SELECT id FROM telegram_folders WHERE user_id=$1 AND is_default", uid)
+    if not default_id:
+        default_id = await db.pool.fetchval("INSERT INTO telegram_folders(user_id,name,is_default) VALUES($1,'Мои каналы',true) RETURNING id", uid)
+    await db.pool.execute("UPDATE telegram_channels SET folder_id=$2 WHERE user_id=$1 AND folder_id IS NULL", uid, default_id)
+    rows = await db.pool.fetch("SELECT * FROM telegram_channels WHERE user_id=$1 ORDER BY created_at", uid)
     return {"items": [{**pub(dict(x)), "stats": await analytics.compute(dict(x))} for x in rows]}
 
 
@@ -130,11 +208,14 @@ async def add_channel(b: Ref, u=Depends(current_user)):
         ent = await tg.resolve(c, ref)
         info = await tg.full_info(c, ent)
     acc = await db.pool.fetchval("SELECT id FROM telegram_accounts WHERE user_id=$1", uid)
+    folder_id = await db.pool.fetchval("INSERT INTO telegram_folders(user_id,name,is_default) VALUES($1,'Мои каналы',true) ON CONFLICT DO NOTHING RETURNING id", uid)
+    if folder_id is None:
+        folder_id = await db.pool.fetchval("SELECT id FROM telegram_folders WHERE user_id=$1 AND is_default", uid)
     try:
         cid = await db.pool.fetchval(
-            """INSERT INTO telegram_channels(user_id,account_id,tg_id,access_hash,username,title,about,is_private,subs,last_sync_at)
-               VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,now()) RETURNING id""",
-            uid, acc, ent.id, ent.access_hash, ent.username, ent.title, info["about"], ent.username is None, info["subs"])
+            """INSERT INTO telegram_channels(user_id,account_id,folder_id,tg_id,access_hash,username,title,about,is_private,subs,last_sync_at)
+               VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,now()) RETURNING id""",
+            uid, acc, folder_id, ent.id, ent.access_hash, ent.username, ent.title, info["about"], ent.username is None, info["subs"])
     except asyncpg.UniqueViolationError:
         raise HTTPException(409, "Канал уже добавлен")
     await db.pool.execute("INSERT INTO telegram_subscriber_snapshots(channel_id,subs) VALUES($1,$2)", cid, info["subs"])
