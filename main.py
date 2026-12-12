@@ -246,7 +246,7 @@ async def posts(cid: int, limit: int = Query(30, ge=1, le=200), offset: int = Qu
                 sort: str = Query("posted_at", pattern="^(posted_at|views|reactions|forwards)$"), u=Depends(current_user)):
     await own(u["id"], cid)
     rows = await db.pool.fetch(
-        f"""SELECT msg_id, posted_at, text, media_type, link, views, forwards, reactions, replies
+        f"""SELECT id, msg_id, posted_at, text, media_type, link, views, forwards, reactions, replies, is_ad, ad_cost, ad_revenue, ad_note
             FROM telegram_posts WHERE channel_id=$1 ORDER BY {sort} DESC LIMIT $2 OFFSET $3""", cid, limit, offset)
     total = await db.pool.fetchval("SELECT count(*) FROM telegram_posts WHERE channel_id=$1", cid)
     return {"items": [dict(x) for x in rows], "total": total}
@@ -292,6 +292,103 @@ async def put_settings(b: SettingsIn, u=Depends(current_user)):
         if k in DEFAULTS:
             await db.pool.execute("INSERT INTO app_settings(user_id,key,value) VALUES($1,$2,$3) ON CONFLICT(user_id,key) DO UPDATE SET value=$3", u["id"], k, str(v))
     return await sync.settings(u["id"])
+
+
+
+# Advanced Analytics & CRM: channel notes, ad tagging and finance ledger.
+class ChannelNoteIn(BaseModel):
+    note: str = Field("", max_length=20000)
+
+
+class AdMarkIn(BaseModel):
+    is_ad: bool
+    cost: float = Field(0, ge=0)
+    revenue: float = Field(0, ge=0)
+    note: str = Field("", max_length=2000)
+
+
+class FinanceIn(BaseModel):
+    channel_id: int | None = None
+    post_id: int | None = None
+    kind: str = Field(..., pattern="^(income|expense)$")
+    amount: float = Field(..., gt=0, le=1000000000)
+    currency: str = Field("RUB", min_length=3, max_length=3)
+    category: str = Field("Реклама", max_length=80)
+    note: str = Field("", max_length=2000)
+    occurred_at: datetime | None = None
+
+
+@r.get("/channels/{cid}/notes")
+async def get_channel_notes(cid: int, u=Depends(current_user)):
+    await own(u["id"], cid)
+    row = await db.pool.fetchrow(
+        "SELECT note, updated_at FROM telegram_channel_notes WHERE user_id=$1 AND channel_id=$2",
+        u["id"], cid)
+    return dict(row) if row else {"note": "", "updated_at": None}
+
+
+@r.put("/channels/{cid}/notes")
+async def put_channel_notes(cid: int, b: ChannelNoteIn, u=Depends(current_user)):
+    await own(u["id"], cid)
+    row = await db.pool.fetchrow(
+        """INSERT INTO telegram_channel_notes(user_id,channel_id,note)
+           VALUES($1,$2,$3)
+           ON CONFLICT(user_id,channel_id) DO UPDATE SET note=EXCLUDED.note,updated_at=now()
+           RETURNING note,updated_at""", u["id"], cid, b.note)
+    return dict(row)
+
+
+@r.patch("/channels/{cid}/posts/{msg_id}/ad")
+async def mark_ad(cid: int, msg_id: int, b: AdMarkIn, u=Depends(current_user)):
+    await own(u["id"], cid)
+    row = await db.pool.fetchrow(
+        """UPDATE telegram_posts p SET is_ad=$3,ad_cost=$4,ad_revenue=$5,ad_note=$6,updated_at=now()
+           FROM telegram_channels c
+           WHERE p.channel_id=c.id AND c.user_id=$1 AND c.id=$2 AND p.msg_id=$7
+           RETURNING p.msg_id,p.is_ad,p.ad_cost,p.ad_revenue,p.ad_note""",
+        u["id"], cid, b.is_ad, b.cost, b.revenue, b.note, msg_id)
+    if not row:
+        raise HTTPException(404, "Публикация не найдена")
+    return dict(row)
+
+
+@r.get("/finance")
+async def finance_list(u=Depends(current_user), limit: int = Query(100, ge=1, le=500)):
+    rows = await db.pool.fetch(
+        """SELECT id,channel_id,post_id,kind,amount,currency,category,note,occurred_at,created_at
+           FROM finance_entries WHERE user_id=$1 ORDER BY occurred_at DESC,id DESC LIMIT $2""",
+        u["id"], limit)
+    totals = await db.pool.fetchrow(
+        """SELECT COALESCE(sum(amount) FILTER(WHERE kind='income'),0)::float AS income,
+                  COALESCE(sum(amount) FILTER(WHERE kind='expense'),0)::float AS expense
+           FROM finance_entries WHERE user_id=$1""", u["id"])
+    return {"items": [dict(x) for x in rows], "totals": dict(totals)}
+
+
+@r.post("/finance")
+async def finance_add(b: FinanceIn, u=Depends(current_user)):
+    if b.channel_id is not None:
+        await own(u["id"], b.channel_id)
+    if b.post_id is not None:
+        ok = await db.pool.fetchval(
+            """SELECT 1 FROM telegram_posts p JOIN telegram_channels c ON c.id=p.channel_id
+               WHERE p.id=$1 AND c.user_id=$2""", b.post_id, u["id"])
+        if not ok:
+            raise HTTPException(404, "Публикация не найдена")
+    row = await db.pool.fetchrow(
+        """INSERT INTO finance_entries(user_id,channel_id,post_id,kind,amount,currency,category,note,occurred_at)
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8,COALESCE($9,now()))
+           RETURNING id,channel_id,post_id,kind,amount,currency,category,note,occurred_at,created_at""",
+        u["id"], b.channel_id, b.post_id, b.kind, b.amount, b.currency.upper(), b.category, b.note, b.occurred_at)
+    return dict(row)
+
+
+@r.delete("/finance/{entry_id}")
+async def finance_delete(entry_id: int, u=Depends(current_user)):
+    result = await db.pool.execute("DELETE FROM finance_entries WHERE id=$1 AND user_id=$2", entry_id, u["id"])
+    if result.endswith(" 0"):
+        raise HTTPException(404, "Запись не найдена")
+    return {"deleted": entry_id}
 
 
 app.include_router(r)

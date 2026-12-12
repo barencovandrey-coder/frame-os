@@ -1,45 +1,94 @@
-# Frame OS · Telegram MTProto
+# Frame OS — Advanced Analytics & CRM
 
-```
-frontend/  статический сайт (Netlify), раздел Media → Telegram работает только через API
-backend/   FastAPI + Telethon (MTProto) + PostgreSQL (Railway)
-```
+Frame OS — одностраничное приложение CRM + Telegram Media Analytics.
 
-## Как это устроено
-- Telegram-сессия создаётся входом по номеру, коду и 2FA через API. Хранится в PostgreSQL в зашифрованном виде (Fernet) и в ответах API не отдаётся.
-- `api_id` / `api_hash` лежат только в переменных окружения backend.
-- Доступ к API по токену (`Authorization: Bearer`). В БД хранится только sha256 токена. Все запросы фильтруются по `user_id`, чужие каналы недоступны (404).
-- Сбор идёт внутри backend (asyncio-планировщик), после деплоя стартует сам. Интервалы по умолчанию: подписчики 6 ч, статистика постов 3 ч, новые посты 15 мин, меняются в «Настройки». Время последнего запуска берётся из `telegram_sync_logs`, поэтому после перезапуска график не сбивается.
-- FloodWait: запросы аккаунта останавливаются до конца ожидания, повторов в цикле нет. Сбойный запуск повторяется только в следующем интервале.
-- Миграции: `backend/migrations/*.sql` применяются при старте один раз каждая.
+## Структура репозитория
 
-## Деплой backend (Railway)
-1. New Project → Deploy from GitHub repo, **Root Directory = `backend`** (используется Dockerfile и `railway.toml`).
-2. Add → Database → PostgreSQL. В Variables сервиса backend добавьте `DATABASE_URL` = `${{Postgres.DATABASE_URL}}`.
-3. Остальные переменные (см. `.env.example`): `TG_API_ID`, `TG_API_HASH` (my.telegram.org → API development tools), `SESSION_ENCRYPTION_KEY`, `FRAME_API_TOKEN`, `CORS_ORIGINS`.
-   - ключ шифрования: `python -c "from cryptography.fernet import Fernet;print(Fernet.generate_key().decode())"`
-   - токен: любая длинная случайная строка, например `python -c "import secrets;print(secrets.token_urlsafe(32))"`
-4. Settings → Networking → Generate Domain. Проверка: `https://<домен>/health`.
-5. Держите **одну реплику**: ожидающий код входа и планировщик живут в памяти процесса. Потерянный `SESSION_ENCRYPTION_KEY` делает сохранённые сессии нечитаемыми, потребуется новый вход.
+Репозиторий плоский: `index.html` — frontend, Python-модули в корне — FastAPI backend. `Dockerfile` собирает backend и копирует SQL-миграции в `/srv/migrations`.
 
-Дополнительные пользователи: `python -m app.cli create-user имя` (из Railway shell), токен показывается один раз.
+- Frontend: статический `index.html`, Netlify.
+- Backend: FastAPI + Telethon, Railway.
+- Database: PostgreSQL.
+- Авторизация API: `Authorization: Bearer ...`; в БД хранится SHA-256 токена.
+- Telegram StringSession шифруется Fernet-ключом `SESSION_ENCRYPTION_KEY`.
+- Все Telegram- и финансовые записи ограничены `user_id`.
 
-## Деплой frontend (Netlify)
-1. Add new site → Import from Git. Base directory пусто, Publish directory = `frontend` (уже в `netlify.toml`), build command пусто.
-2. Верните в `CORS_ORIGINS` на Railway адрес сайта (`https://имя.netlify.app`).
-3. Откройте сайт → Media → «API»: адрес Railway и `FRAME_API_TOKEN`. Они хранятся в localStorage браузера. Статистика там не хранится.
+## Новые возможности Advanced Analytics & CRM
 
-## Первый запуск
-Media → «Подключить Telegram» (номер → код → 2FA при необходимости) → «+ Канал» (`@username`, `t.me/username`, `t.me/c/ID/…` или ID). Первичный сбор стартует сразу.
+### Media
+- Папки каналов сохранены; отдельная плитка «Все каналы» убрана.
+- Фильтр списка каналов по названию и username.
+- Заметки к каналам хранятся в PostgreSQL.
+- Маркировка рекламных публикаций (флаг на публикации).
+- Финансовый журнал: доходы, расходы, категории, комментарии, привязка к каналу, сводные суммы.
+- API позволяет хранить рекламные затраты и доходы непосредственно на посте (`ad_cost`, `ad_revenue`).
 
-## Ограничения Telegram
-- Просмотры это счётчик просмотров поста, а не охват и не уникальные пользователи. Охват и приходы/уходы подписчиков отдаёт только статистика канала администратору, в систему они не включены.
-- История подписчиков начинается с момента добавления канала. Если за период замеров ещё нет, прирост считается от первого замера и помечается `partial`.
-- Приватные каналы доступны, только если подключённый аккаунт в них состоит. Invite-ссылки автоматически не принимаются.
-- Комментарии приходят, только если у канала включено обсуждение. Иначе `null`, а не 0.
+### CRM
+- Пользовательские поля, типы свойств, таблица, доска и календарь — в существующем CRM.
+- Фильтры и сохранённые представления — в существующем CRM.
+- Настройка темы, акцентного цвета и плотности интерфейса сохраняется отдельно для каждого проекта в локальном хранилище браузера.
+- Данные CRM текущей версии остаются в localStorage браузера; они не синхронизируются между устройствами.
 
-## Формулы
-ERR = (ср. реакции + ср. пересылки) / ср. просмотры × 100%; View Rate = ср. просмотры / подписчики × 100%; Growth = текущие − на начало периода; Growth Rate = Growth / на начало × 100%. Средние и медиана считаются по последним 30 публикациям.
+## Деплой Railway (backend)
 
-## API
-`GET/POST /api/telegram/channels`, `DELETE|GET /api/telegram/channels/{id}`, `…/{id}/stats|posts|history`, `POST /api/telegram/auth/send-code|verify-code|verify-2fa|logout`, `GET /api/telegram/auth/status`, `POST /api/telegram/sync`, `GET /api/telegram/sync/status`, `PUT /api/telegram/settings`, `GET /health`.
+1. Создайте/откройте Railway Project и подключите этот GitHub-репозиторий.
+2. У сервиса оставьте **Root Directory = /** (корень репозитория). Railway использует `Dockerfile` и `railway.toml`.
+3. Добавьте PostgreSQL в проект Railway.
+4. В Variables backend-сервиса задайте:
+   - `DATABASE_URL` = `${{Postgres.DATABASE_URL}}` (выберите фактическое имя PostgreSQL-сервиса в Railway).
+   - `TG_API_ID` — API ID из https://my.telegram.org.
+   - `TG_API_HASH` — API Hash оттуда же.
+   - `SESSION_ENCRYPTION_KEY` — Fernet key.
+   - `FRAME_API_TOKEN` — длинный секретный API-токен.
+   - `CORS_ORIGINS` — полный URL Netlify сайта, например `https://имя-сайта.netlify.app`.
+   - `SCHEDULER_ENABLED` — `1` (по умолчанию).
+5. Генерировать ключи можно локально:
+   ```bash
+   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+   python -c "import secrets; print(secrets.token_urlsafe(32))"
+   ```
+6. Сгенерируйте публичный домен в Settings → Networking. Проверьте `https://ВАШ-ДОМЕН/health`.
+7. Оставьте одну реплику: планировщик и ожидание Telegram-кода находятся в памяти одного процесса.
+
+При старте backend автоматически применяет новые SQL-файлы из `migrations/` по порядку, один раз каждый. Миграция `003_advanced_analytics_crm.sql` добавляет флаги рекламных постов, заметки каналов и финансовый журнал. Перед обновлением сделайте backup PostgreSQL.
+
+## Деплой Netlify (frontend)
+
+1. Подключите тот же репозиторий к Netlify.
+2. **Base directory** — пусто / корень репозитория.
+3. **Build command** — пусто.
+4. **Publish directory** — `.` (это уже задано в `netlify.toml`).
+5. После публикации убедитесь, что URL сайта включён в `CORS_ORIGINS` на Railway.
+6. Откройте Frame OS → Media → API и укажите Railway URL и `FRAME_API_TOKEN`.
+
+API URL и токен сохраняются в localStorage браузера. Не передавайте токен третьим лицам.
+
+## Обновление существующей установки
+
+1. Сделайте резервную копию PostgreSQL в Railway (Database → Backups).
+2. Скачайте архив новой версии и распакуйте его.
+3. Обновите исходники в GitHub либо загрузите файлы в существующий репозиторий. Не удаляйте переменные Railway.
+4. Railway выполнит новый Docker build и применит миграцию `003_advanced_analytics_crm.sql` автоматически.
+5. Опубликуйте обновлённый `index.html` на Netlify (Deploys → Trigger deploy).
+6. Проверьте `/health`, откройте Media, проверьте заметку канала и тестовую финансовую запись.
+
+Не удаляйте PostgreSQL и не меняйте `SESSION_ENCRYPTION_KEY`: потеря этого ключа сделает существующие Telegram-сессии нечитаемыми.
+
+## Первый запуск Telegram
+
+Media → API: введите Railway URL и токен. Затем подключите Telegram (номер → код → пароль 2FA при необходимости) и добавьте канал через `@username` или `t.me/username`.
+
+## API additions
+
+- `GET/PUT /api/telegram/channels/{id}/notes`
+- `PATCH /api/telegram/channels/{id}/posts/{msg_id}/ad`
+- `GET/POST /api/telegram/finance`
+- `DELETE /api/telegram/finance/{entry_id}`
+
+## Проверки и ограничения
+
+- `GET /health` проверяет доступность PostgreSQL.
+- Просмотры постов — счётчики Telegram, не уникальный охват.
+- История подписчиков накапливается с момента добавления канала.
+- Приватные каналы доступны, только если Telegram-аккаунт состоит в них.
+- CRM-проекты и их записи хранятся в localStorage конкретного браузера. Для полноценной синхронизации CRM между устройствами потребуется отдельный backend API для CRM-данных.
