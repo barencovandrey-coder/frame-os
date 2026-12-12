@@ -218,10 +218,18 @@ let inM=false,mc=null,activeFolder=null;
 const MD={ch:[],folders:[],auth:null,sy:null,err:'',det:null,finance:null},nf=n=>new Intl.NumberFormat('ru').format(Math.round(n||0)),sg=n=>(n>0?'+':'')+nf(n),pc=v=>v==null?'—':(v>0?'+':'')+v.toFixed(1)+'%',pl=v=>v==null?'—':v.toFixed(1)+'%',hm=t=>new Date(t).toLocaleTimeString('ru',{hour:'2-digit',minute:'2-digit'});
 const usd=n=>new Intl.NumberFormat('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}).format(Number(n)||0);
 const ago=t=>{if(!t)return'никогда';const m=Math.round((Date.now()-new Date(t))/6e4);return m<1?'только что':m<60?m+' мин назад':m<1440?Math.round(m/60)+' ч назад':Math.round(m/1440)+' дн назад'};
-const cfg=()=>{try{return JSON.parse(localStorage.getItem('frameos.api')||'{}')}catch(e){return{}}};
-async function api(path,o={}){const c=cfg();if(!c.url||!c.token)throw new Error('nocfg');let r;
-try{r=await fetch(c.url.replace(/\/$/,'')+path,{method:o.m||'GET',headers:{Authorization:'Bearer '+c.token,'Content-Type':'application/json'},body:o.b?JSON.stringify(o.b):undefined})}catch(e){throw new Error('Backend недоступен')}
-const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(typeof j.detail==='string'?j.detail:'Ошибка '+r.status);return j}
+const API_CFG_KEY='frameos.api';
+const cfg=()=>{try{const raw=window.localStorage.getItem(API_CFG_KEY);const c=raw?JSON.parse(raw):{};return c&&typeof c==='object'?{url:String(c.url||'').trim(),token:String(c.token||'').trim()}:{};}catch(e){return window.__frameApiCfg||{};}};
+function saveApiCfg(value){const clean={url:String(value.url||'').trim().replace(/\/$/,''),token:String(value.token||'').trim()};window.__frameApiCfg=clean;try{window.localStorage.setItem(API_CFG_KEY,JSON.stringify(clean));}catch(e){throw new Error('Safari запретил сохранение настроек сайта. Разреши хранение данных для frame-os.netlify.app и повтори сохранение.');}return clean;}
+async function api(path,o={}){const c=cfg();if(!c.url||!c.token)throw new Error('Не заданы адрес Backend или API-токен. Открой настройки API.');
+let url;try{url=new URL(c.url);if(!/^https?:$/.test(url.protocol))throw new Error();}catch(e){throw new Error('Некорректный адрес Backend. Укажи полный HTTPS-адрес Railway.');}
+const headers={'Authorization':'Bearer '+c.token,'Accept':'application/json'};if(o.b!==undefined)headers['Content-Type']='application/json';
+let r;try{r=await fetch(url.origin+url.pathname.replace(/\/$/,'')+path,{method:o.m||'GET',headers,body:o.b!==undefined?JSON.stringify(o.b):undefined,mode:'cors',credentials:'omit',cache:'no-store',redirect:'follow'});}catch(e){const msg=String(e&&e.message||'');throw new Error('Не удалось выполнить запрос к Backend. Проверь интернет, HTTPS и разрешение запросов в Safari. '+(msg&&msg!=='Load failed'?msg:''));}
+const raw=await r.text();let j={};try{j=raw?JSON.parse(raw):{};}catch(e){j={detail:raw.slice(0,180)||'Сервер вернул не JSON'};}
+if(r.status===401)throw new Error('Backend отклонил API-токен (401). Сверь токен с FRAME_API_TOKEN в Railway. Сам токен в чат не отправляй.');
+if(r.status===403)throw new Error('Backend запретил доступ (403). Проверь права и CORS_ORIGINS.');
+if(!r.ok)throw new Error(typeof j.detail==='string'?j.detail:'Ошибка Backend: HTTP '+r.status);
+return j;}
 async function refresh(){if(!cfg().token){renderAll();return}
 try{MD.err='';const[a,l,s,f]=await Promise.all([api('/api/telegram/auth/status'),api('/api/telegram/channels'),api('/api/telegram/sync/status'),api('/api/telegram/folders')]);MD.auth=a;MD.ch=l.items;MD.sy=s;MD.folders=f.items;if(activeFolder===null&&MD.folders.length)activeFolder=MD.folders.find(x=>x.is_default)?.id??'all';
 if(mc){const q='/api/telegram/channels/'+mc,[st,h,p,n,f]=await Promise.all([api(q+'/stats'),api(q+'/history?days=90'),api(q+'/posts?limit=30'),api(q+'/notes'),api('/api/telegram/finance?channel_id='+mc)]);MD.det={st,h,p:p.items,notes:n,finance:f}}}catch(e){MD.err=e.message}
@@ -255,7 +263,7 @@ document.addEventListener('click',e=>{const t=e.target,c=s=>t.closest(s);let b;
 if(t.id==='mdl'||c('[data-mclose]')){cl();return}
 if(c('[data-media]')){inM=true;mc=null;MD.det=null;$('#sb').classList.remove('on');$('#scrim').classList.remove('on');renderAll();refresh();return}
 if(c('[data-mcfg]')){const k=cfg();mdl(`<h3 style="margin:0">Backend</h3>${inp('cu','https://your-app.up.railway.app',k.url||'')}${inp('ct','Токен доступа (FRAME_API_TOKEN)',k.token||'','password')}<div class="fm"><button class="pri" data-scfg>Сохранить</button><button class="ghost" data-mclose>Закрыть</button></div>`);return}
-if(c('[data-scfg]')){localStorage.setItem('frameos.api',JSON.stringify({url:$('#cu').value.trim(),token:$('#ct').value.trim()}));cl();refresh();return}
+if(c('[data-scfg]')){try{saveApiCfg({url:$('#cu').value,token:$('#ct').value});cl();refresh()}catch(e){alert(e.message)}return}
 if(c('[data-mauth]')){mdl(`<h3 style="margin:0">Подключить Telegram</h3><p style="margin:0;color:var(--mut);font-size:13px">Номер в международном формате. Код придёт в Telegram.</p>${inp('ap','+79990000000','','tel')}<div class="fm"><button class="pri" data-asend>Получить код</button><button class="ghost" data-mclose>Закрыть</button></div>`);return}
 if(c('[data-asend]')){run(async()=>{await api('/api/telegram/auth/send-code',{m:'POST',b:{phone:$('#ap').value.trim()}});mdl(`<h3 style="margin:0">Код подтверждения</h3>${inp('ac','Код из Telegram','','text')}<div class="fm"><button class="pri" data-acode>Войти</button></div>`)});return}
 if(c('[data-acode]')){run(async()=>{const r=await api('/api/telegram/auth/verify-code',{m:'POST',b:{code:$('#ac').value.trim()}});if(r.status==='2fa')mdl(`<h3 style="margin:0">Пароль 2FA</h3>${inp('apw','Облачный пароль Telegram','','password')}<div class="fm"><button class="pri" data-a2fa>Подтвердить</button></div>`);else{cl();refresh()}});return}
