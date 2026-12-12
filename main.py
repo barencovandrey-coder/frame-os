@@ -28,7 +28,15 @@ async def lifespan(app):
 
 
 app = FastAPI(title="Frame OS · Telegram MTProto", lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS, allow_methods=["*"], allow_headers=["Authorization", "Content-Type"])
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=CORS_ORIGINS,
+    allow_origin_regex=r"^https://([a-z0-9-]+--)?frame-os\.netlify\.app$",
+    allow_methods=["*"],
+    allow_headers=["*"],
+    allow_credentials=False,
+    max_age=600,
+)
 
 
 @app.exception_handler(UserError)
