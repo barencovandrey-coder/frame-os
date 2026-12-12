@@ -312,7 +312,7 @@ class FinanceIn(BaseModel):
     post_id: int | None = None
     kind: str = Field(..., pattern="^(income|expense)$")
     amount: float = Field(..., gt=0, le=1000000000)
-    currency: str = Field("RUB", min_length=3, max_length=3)
+    currency: str = Field("USD", min_length=3, max_length=3)
     category: str = Field("Реклама", max_length=80)
     note: str = Field("", max_length=2000)
     occurred_at: datetime | None = None
@@ -353,15 +353,26 @@ async def mark_ad(cid: int, msg_id: int, b: AdMarkIn, u=Depends(current_user)):
 
 
 @r.get("/finance")
-async def finance_list(u=Depends(current_user), limit: int = Query(100, ge=1, le=500)):
-    rows = await db.pool.fetch(
-        """SELECT id,channel_id,post_id,kind,amount,currency,category,note,occurred_at,created_at
-           FROM finance_entries WHERE user_id=$1 ORDER BY occurred_at DESC,id DESC LIMIT $2""",
-        u["id"], limit)
-    totals = await db.pool.fetchrow(
-        """SELECT COALESCE(sum(amount) FILTER(WHERE kind='income'),0)::float AS income,
-                  COALESCE(sum(amount) FILTER(WHERE kind='expense'),0)::float AS expense
-           FROM finance_entries WHERE user_id=$1""", u["id"])
+async def finance_list(u=Depends(current_user), limit: int = Query(100, ge=1, le=500), channel_id: int | None = None):
+    # Finance is scoped to a single channel when channel_id is supplied.
+    if channel_id is not None:
+        await own(u["id"], channel_id)
+        rows = await db.pool.fetch(
+            """SELECT id,channel_id,post_id,kind,amount,currency,category,note,occurred_at,created_at
+               FROM finance_entries WHERE user_id=$1 AND channel_id=$2
+               ORDER BY occurred_at DESC,id DESC LIMIT $3""", u["id"], channel_id, limit)
+        totals = await db.pool.fetchrow(
+            """SELECT COALESCE(sum(amount) FILTER(WHERE kind='income' AND currency='USD'),0)::float AS income,
+                      COALESCE(sum(amount) FILTER(WHERE kind='expense' AND currency='USD'),0)::float AS expense
+               FROM finance_entries WHERE user_id=$1 AND channel_id=$2""", u["id"], channel_id)
+    else:
+        rows = await db.pool.fetch(
+            """SELECT id,channel_id,post_id,kind,amount,currency,category,note,occurred_at,created_at
+               FROM finance_entries WHERE user_id=$1 ORDER BY occurred_at DESC,id DESC LIMIT $2""", u["id"], limit)
+        totals = await db.pool.fetchrow(
+            """SELECT COALESCE(sum(amount) FILTER(WHERE kind='income'),0)::float AS income,
+                      COALESCE(sum(amount) FILTER(WHERE kind='expense'),0)::float AS expense
+               FROM finance_entries WHERE user_id=$1""", u["id"])
     return {"items": [dict(x) for x in rows], "totals": dict(totals)}
 
 
